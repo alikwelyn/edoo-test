@@ -1,0 +1,175 @@
+trigger:
+- main
+- develop
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  nodeVersion: '18.x'
+  dockerRegistryServiceConnection: 'AzureContainerRegistry'
+  imageName: 'benefits-api'
+  containerRegistry: 'yourregistry.azurecr.io'
+  kubernetesServiceConnection: 'your-k8s-connection'
+  kubernetesNamespace: 'benefits-api'
+  gcpProjectId: ''
+  gcpRegion: 'us-central1'
+  cloudRunService: 'benefits-api'
+
+stages:
+- stage: Build
+  displayName: 'Build e Testes'
+  jobs:
+  - job: BuildAndTest
+    displayName: 'Build e Testes'
+    steps:
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '$(nodeVersion)'
+      displayName: 'Instalar Node.js'
+
+    - script: npm ci
+      displayName: 'Instalar dependências'
+
+    - script: npm run lint --if-present
+      displayName: 'Executar linting'
+      continueOnError: true
+
+    - script: npm test
+      displayName: 'Executar testes automatizados'
+      env:
+        NODE_ENV: test
+
+    - script: npm run build --if-present
+      displayName: 'Build da aplicação'
+      continueOnError: true
+
+    - task: PublishTestResults@2
+      inputs:
+        testResultsFormat: 'JUnit'
+        testResultsFiles: '**/test-results.xml'
+        failTaskOnFailedTests: true
+      displayName: 'Publicar resultados dos testes'
+      continueOnError: true
+
+    - task: PublishCodeCoverageResults@1
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: '$(System.DefaultWorkingDirectory)/**/coverage/cobertura-coverage.xml'
+        reportDirectory: '$(System.DefaultWorkingDirectory)/**/coverage'
+      displayName: 'Publicar cobertura de código'
+      continueOnError: true
+
+    - task: Docker@2
+      displayName: 'Build da imagem Docker'
+      inputs:
+        containerRegistry: '$(dockerRegistryServiceConnection)'
+        repository: '$(imageName)'
+        command: 'build'
+        Dockerfile: '**/Dockerfile'
+        tags: |
+          $(Build.BuildId)
+          latest
+
+    - task: Docker@2
+      displayName: 'Push da imagem Docker'
+      inputs:
+        containerRegistry: '$(dockerRegistryServiceConnection)'
+        repository: '$(imageName)'
+        command: 'push'
+        tags: |
+          $(Build.BuildId)
+          latest
+
+- stage: DeployToStaging
+  displayName: 'Deploy para Staging'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - deployment: DeployToStaging
+    displayName: 'Deploy para Staging'
+    environment: 'staging'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: KubernetesManifest@1
+            displayName: 'Deploy para Kubernetes Staging'
+            inputs:
+              action: 'deploy'
+              kubernetesServiceConnection: '$(kubernetesServiceConnection)'
+              namespace: '$(kubernetesNamespace)-staging'
+              manifests: |
+                $(Pipeline.Workspace)/k8s/deployment.yaml
+                $(Pipeline.Workspace)/k8s/service.yaml
+              containers: '$(containerRegistry)/$(imageName):$(Build.BuildId)'
+
+- stage: DeployToProduction
+  displayName: 'Deploy para Produção'
+  dependsOn: DeployToStaging
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployToProduction
+    displayName: 'Deploy para Produção'
+    environment: 'production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: KubernetesManifest@1
+            displayName: 'Deploy para Kubernetes Production'
+            inputs:
+              action: 'deploy'
+              kubernetesServiceConnection: '$(kubernetesServiceConnection)'
+              namespace: '$(kubernetesNamespace)-production'
+              manifests: |
+                $(Pipeline.Workspace)/k8s/deployment.yaml
+                $(Pipeline.Workspace)/k8s/service.yaml
+              containers: '$(containerRegistry)/$(imageName):$(Build.BuildId)'
+
+- stage: DeployToCloudRun
+  displayName: 'Deploy para Google Cloud Run'
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - job: DeployCloudRun
+    displayName: 'Deploy para Cloud Run'
+    steps:
+    - task: Docker@2
+      displayName: 'Login no ACR'
+      inputs:
+        containerRegistry: '$(dockerRegistryServiceConnection)'
+        command: 'login'
+
+    - script: |
+        set -eux
+        echo "Instalando gcloud SDK"
+        sudo apt-get update -y
+        sudo apt-get install -y apt-transport-https ca-certificates gnupg curl
+        echo "deb [signed-by=/usr/share/keyrings/cloud.google.gpg] http://packages.cloud.google.com/apt cloud-sdk main" | sudo tee /etc/apt/sources.list.d/google-cloud-sdk.list
+        curl https://packages.cloud.google.com/apt/doc/apt-key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/cloud.google.gpg
+        sudo apt-get update -y && sudo apt-get install -y google-cloud-sdk
+        
+        echo "Autenticando no GCP"
+        echo "$(GCP_SA_KEY)" > gcp-key.json
+        gcloud auth activate-service-account --key-file=gcp-key.json
+        gcloud config set project $(gcpProjectId)
+        gcloud auth configure-docker gcr.io -q
+        
+        echo "Pull image do ACR e push para GCR"
+        ACR_IMAGE="$(containerRegistry)/$(imageName):$(Build.BuildId)"
+        GCR_IMAGE="gcr.io/$(gcpProjectId)/$(imageName):$(Build.BuildId)"
+        docker pull "$ACR_IMAGE"
+        docker tag "$ACR_IMAGE" "$GCR_IMAGE"
+        docker push "$GCR_IMAGE"
+        
+        echo "Deploy para Cloud Run"
+        gcloud run deploy $(cloudRunService) \
+          --image "$GCR_IMAGE" \
+          --region $(gcpRegion) \
+          --platform managed \
+          --allow-unauthenticated \
+          --set-env-vars NODE_ENV=production,DB_STORAGE=/tmp/database.sqlite,PORT=3000
+      displayName: 'Push para GCR e Deploy no Cloud Run'
+      env:
+        GCP_SA_KEY: $(GCP_SA_KEY)

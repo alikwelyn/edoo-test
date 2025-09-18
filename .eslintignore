@@ -1,0 +1,11 @@
+node_modules
+coverage
+.nyc_output
+k8s
+Dockerfile
+azure-pipelines.yml
+.env
+*.sqlite
+*.sqlite3
+*.db
+/app/data/

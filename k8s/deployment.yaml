@@ -1,0 +1,66 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: benefits-api
+  labels:
+    app: benefits-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: benefits-api
+  template:
+    metadata:
+      labels:
+        app: benefits-api
+    spec:
+      containers:
+      - name: benefits-api
+        image: yourregistry.azurecr.io/benefits-api:latest
+        ports:
+        - containerPort: 3000
+        env:
+        - name: NODE_ENV
+          value: "production"
+        - name: DB_STORAGE
+          value: "/app/data/database.sqlite"
+        - name: PORT
+          value: "3000"
+        resources:
+          requests:
+            memory: "128Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /ping
+            port: 3000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /ping
+            port: 3000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: data-storage
+          mountPath: /app/data
+      volumes:
+      - name: data-storage
+        persistentVolumeClaim:
+          claimName: benefits-api-pvc
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: benefits-api-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: standard-rwo
