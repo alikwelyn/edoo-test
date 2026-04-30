@@ -1,7 +1,7 @@
 {
   "name": "edoo",
   "version": "1.0.0",
-  "description": "",
+  "description": "XYZ",
   "main": "index.js",
   "scripts": {
     "dev": "nodemon src/index.js",
